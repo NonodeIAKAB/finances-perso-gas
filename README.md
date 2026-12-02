@@ -25,7 +25,7 @@
 |---|---|---|
 | ![Dashboard](docs/screenshots/dashboard-light.png) | ![Dark mode](docs/screenshots/dashboard-dark.png) | ![Scan](docs/screenshots/mobile-scan.png) |
 
-> Les captures utilisent des données fictives.
+> Les captures utilisent des **données fictives** générées par [`src/Demo.gs`](src/Demo.gs) (voir [Mode démo](#-mode-démo)).
 
 ---
 
@@ -168,6 +168,7 @@ sequenceDiagram
 │   ├── Index.html         # Structure de l'interface
 │   ├── Styles.html        # Styles complémentaires (cartes, animations, mode sombre)
 │   ├── JavaScript.html    # Logique client : filtres, KPI, graphiques, tableau, upload
+│   ├── Demo.gs            # Jeu de données fictif sur 12 mois (mode démo)
 │   └── appsscript.json    # Manifeste : fuseau, runtime V8, service Drive, accès Web App
 └── docs/
     ├── INSTALLATION.md    # Guide d'installation pas à pas
@@ -180,6 +181,22 @@ Environ 15 minutes, sans rien installer sur son ordinateur → **[docs/INSTALLAT
 
 En résumé : créer un Google Sheet → coller les fichiers de `src/` dans Apps Script → exécuter `setup()` → ajouter la clé Groq dans les propriétés du script → déployer en Web App → exécuter `installTrigger()`.
 
+## 🧪 Mode démo
+
+Pour essayer l'application sans saisir de vraies dépenses, `src/Demo.gs` génère **12 mois de données fictives** (décembre 2024 → novembre 2025, environ 345 dépenses) :
+
+- **saisonnalité réaliste** : électricité plus chère l'hiver, cadeaux en décembre, soldes en janvier, vacances en août, rentrée en septembre ;
+- **génération déterministe** (générateur pseudo-aléatoire à graine) : le même jeu de données à chaque exécution ;
+- un mois « vitrine » (novembre 2025) qui illustre toutes les fonctionnalités : catégories en dépassement de budget, tickets « À vérifier », sources photo et saisie manuelle, plusieurs moyens de paiement ;
+- adaptation automatique aux catégories de l'onglet `Budgets`.
+
+| Fonction | Effet |
+|---|---|
+| `addDemoData()` | Ajoute les 12 mois de données (refuse de s'exécuter si des données démo existent déjà) |
+| `removeDemoData()` | Supprime uniquement les lignes dont l'ID commence par `DEMO-` |
+
+Dans le dashboard, choisir ensuite **2025 → Novembre** : la courbe « Évolution sur 12 mois » est entièrement remplie.
+
 ## 🗺️ Évolutions envisagées
 
 - [ ] Import des relevés bancaires (CSV) et rapprochement automatique avec les tickets
@@ -187,6 +204,7 @@ En résumé : créer un Google Sheet → coller les fichiers de `src/` dans Apps
 - [ ] Alertes de dépassement de budget par catégorie
 - [ ] Détection des dépenses récurrentes (abonnements)
 - [ ] Tests unitaires des fonctions d'extraction et de normalisation
+- [ ] Lien de démonstration public alimenté par le jeu de données fictif
 
 ## 🎓 Compétences mobilisées
 

@@ -70,6 +70,13 @@ Dans `Code.gs`, exécuter **`installTrigger`**. Par défaut, le scan passe chaqu
 
 Pour un traitement immédiat : menu **💶 Finances → Traiter les tickets maintenant** dans le Sheet.
 
+## 8. (Facultatif) Charger des données de démonstration
+
+1. Créer un fichier Script nommé `Demo` et y coller [`src/Demo.gs`](../src/Demo.gs).
+2. Exécuter **`addDemoData`** : 12 mois de dépenses fictives (déc. 2024 → nov. 2025) sont ajoutés, avec un récapitulatif mensuel dans le journal.
+3. Dans la Web App : **⟳**, puis filtres **2025 → Novembre**.
+4. Pour tout retirer : exécuter **`removeDemoData`** (seules les lignes `DEMO-…` sont supprimées).
+
 ---
 
 ## ✅ Tests de validation
