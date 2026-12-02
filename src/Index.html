@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <title>Mes Finances</title>
+
+  <!-- Thème appliqué avant l'affichage (évite le flash blanc en mode sombre) -->
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem('fin-theme'); } catch (e) {}
+      if (t === 'dark' || (!t && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches)) {
+        document.documentElement.classList.add('dark');
+      }
+    })();
+  </script>
+
+  <!-- Tailwind CSS + Chart.js via CDN (gratuits, rien à installer) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = { darkMode: 'class', theme: { extend: { fontFamily: { sans: ['Inter', 'system-ui', 'sans-serif'] } } } };
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+
+  <?!= include('Styles'); ?>
+</head>
+
+<body class="bg-slate-50 text-slate-800 dark:bg-slate-950 dark:text-slate-200 min-h-screen">
+
+  <!-- ============================== EN-TÊTE ============================== -->
+  <header class="sticky top-0 z-30 backdrop-blur bg-slate-50/80 dark:bg-slate-950/80 border-b border-slate-200/70 dark:border-slate-800">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex items-center gap-3">
+      <div class="h-9 w-9 rounded-xl bg-gradient-to-br from-indigo-500 to-emerald-500 grid place-items-center text-white text-lg shadow">€</div>
+      <div class="flex-1 min-w-0">
+        <h1 class="font-extrabold text-lg leading-tight">Mes Finances</h1>
+        <p id="subtitle" class="text-xs text-slate-500 truncate">Chargement…</p>
+      </div>
+      <button id="btnRefresh" class="btn h-10 w-10 !p-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" title="Actualiser">⟳</button>
+      <button id="btnTheme" class="btn h-10 w-10 !p-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" title="Mode clair / sombre">🌓</button>
+      <button id="btnAddTop" class="btn hidden sm:inline-flex bg-indigo-600 hover:bg-indigo-700 text-white shadow">＋ Nouvelle dépense</button>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 pb-28 pt-4 space-y-4">
+
+    <!-- ============================== FILTRES ============================== -->
+    <section class="card p-3 sm:p-4">
+      <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 sm:gap-3">
+        <select id="fYear" class="input"></select>
+        <select id="fMonth" class="input"></select>
+        <select id="fCategory" class="input"></select>
+        <select id="fType" class="input">
+          <option value="">Fixe + Variable</option>
+          <option value="Fixe">Fixe</option>
+          <option value="Variable">Variable</option>
+        </select>
+        <input id="fSearch" class="input col-span-2" type="search" placeholder="🔎 Rechercher (commerçant, note, montant…)">
+      </div>
+      <div id="activeFilters" class="flex flex-wrap gap-2 mt-2 empty:hidden"></div>
+    </section>
+
+    <!-- Alerte tickets à vérifier -->
+    <button id="alertVerify" class="hidden w-full text-left card p-3 sm:p-4 !border-amber-300 !bg-amber-50 dark:!bg-amber-950/40 dark:!border-amber-800 flex items-center gap-3">
+      <span class="text-2xl">⚠️</span>
+      <span class="flex-1 text-sm"><b id="alertCount">0</b> dépense(s) à vérifier — <span class="underline">afficher</span></span>
+    </button>
+
+    <!-- ============================== KPI ============================== -->
+    <section class="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+      <div class="card p-4">
+        <p class="label">Total dépensé</p>
+        <p id="kTotal" class="text-2xl sm:text-3xl font-extrabold tracking-tight">—</p>
+        <p id="kTotalSub" class="text-xs text-slate-500 mt-1">&nbsp;</p>
+      </div>
+      <div class="card p-4">
+        <p class="label">Budget restant</p>
+        <p id="kRemain" class="text-2xl sm:text-3xl font-extrabold tracking-tight">—</p>
+        <div class="mt-2 h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+          <div id="kBar" class="h-full rounded-full bg-emerald-500 transition-all duration-500" style="width:0%"></div>
+        </div>
+        <p id="kRemainSub" class="text-xs text-slate-500 mt-1">&nbsp;</p>
+      </div>
+      <div class="card p-4">
+        <p class="label">Moyenne / jour</p>
+        <p id="kDaily" class="text-2xl sm:text-3xl font-extrabold tracking-tight">—</p>
+        <p id="kDailySub" class="text-xs text-slate-500 mt-1">&nbsp;</p>
+      </div>
+      <div class="card p-4">
+        <p class="label">Transactions</p>
+        <p id="kCount" class="text-2xl sm:text-3xl font-extrabold tracking-tight">—</p>
+        <p id="kCountSub" class="text-xs mt-1">&nbsp;</p>
+      </div>
+    </section>
+
+    <!-- ============================== GRAPHIQUES ============================== -->
+    <section class="grid lg:grid-cols-2 gap-3 sm:gap-4">
+      <div class="card p-4">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="font-bold">Répartition par catégorie</h2>
+          <span class="text-xs text-slate-500">clic = filtrer</span>
+        </div>
+        <div class="chart-box"><canvas id="chDonut"></canvas></div>
+      </div>
+      <div class="card p-4">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="font-bold">Dépensé vs Budget</h2>
+          <span id="budgetPeriodLabel" class="text-xs text-slate-500"></span>
+        </div>
+        <div class="chart-box"><canvas id="chBudget"></canvas></div>
+      </div>
+      <div class="card p-4 lg:col-span-2">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="font-bold">Évolution sur 12 mois</h2>
+          <span class="text-xs text-slate-500">clic = voir le mois</span>
+        </div>
+        <div class="chart-box"><canvas id="chTrend"></canvas></div>
+      </div>
+    </section>
+
+    <!-- ============================== TABLEAU ============================== -->
+    <section class="card overflow-hidden">
+      <div class="p-4 flex items-center justify-between gap-2">
+        <h2 class="font-bold">Transactions</h2>
+        <div class="flex items-center gap-2 text-xs">
+          <a id="lnkSheet" target="_blank" class="text-indigo-600 dark:text-indigo-400 hover:underline">Ouvrir le Sheet ↗</a>
+          <span class="text-slate-300">|</span>
+          <a id="lnkInbox" target="_blank" class="text-indigo-600 dark:text-indigo-400 hover:underline">Dossier tickets ↗</a>
+        </div>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-sm">
+          <thead class="text-xs uppercase tracking-wide text-slate-500 bg-slate-50 dark:bg-slate-900/60">
+            <tr>
+              <th class="sort-th text-left px-4 py-2" data-sort="date">Date</th>
+              <th class="sort-th text-left px-2 py-2" data-sort="commercant">Commerçant</th>
+              <th class="sort-th text-left px-2 py-2 hidden md:table-cell" data-sort="categorie">Catégorie</th>
+              <th class="sort-th text-right px-2 py-2" data-sort="montant">Montant</th>
+              <th class="sort-th text-left px-2 py-2 hidden lg:table-cell" data-sort="modePaiement">Paiement</th>
+              <th class="sort-th text-left px-2 py-2 hidden lg:table-cell" data-sort="type">Type</th>
+              <th class="sort-th text-left px-2 py-2 hidden sm:table-cell" data-sort="statut">Statut</th>
+              <th class="text-right px-4 py-2">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="tBody" class="divide-y divide-slate-100 dark:divide-slate-800"></tbody>
+        </table>
+      </div>
+      <div class="p-3 text-center">
+        <button id="btnMore" class="btn hidden text-sm bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700">Afficher plus</button>
+        <p id="tEmpty" class="hidden text-sm text-slate-500 py-6">Aucune dépense pour ces filtres.</p>
+      </div>
+    </section>
+  </main>
+
+  <!-- Bouton flottant (mobile) -->
+  <button id="fab" class="sm:hidden fixed bottom-5 right-5 z-30 h-16 w-16 rounded-2xl bg-indigo-600 text-white text-3xl shadow-2xl shadow-indigo-600/40 active:scale-95 transition">＋</button>
+
+  <!-- ============================== MODALE SAISIE ============================== -->
+  <div id="modal" class="hidden fixed inset-0 z-40">
+    <div id="modalBackdrop" class="absolute inset-0 bg-slate-900/50 backdrop-blur-sm"></div>
+    <div class="absolute inset-x-0 bottom-0 sm:inset-0 sm:grid sm:place-items-center p-0 sm:p-4">
+      <form id="form" class="sheet-enter card !rounded-b-none sm:!rounded-3xl w-full sm:max-w-lg max-h-[92vh] overflow-y-auto p-5 space-y-4" autocomplete="off">
+        <div class="flex items-center justify-between">
+          <h3 id="formTitle" class="text-lg font-extrabold">Nouvelle dépense</h3>
+          <button type="button" id="btnClose" class="h-9 w-9 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-xl">✕</button>
+        </div>
+
+        <!-- Scan de ticket -->
+        <div id="scanZone" class="grid grid-cols-2 gap-2">
+          <label class="btn cursor-pointer bg-emerald-600 hover:bg-emerald-700 text-white">
+            📷 Photo du ticket
+            <input id="inCamera" type="file" accept="image/*" capture="environment" class="hidden">
+          </label>
+          <label class="btn cursor-pointer bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700">
+            🖼️ Galerie / PDF
+            <input id="inFile" type="file" accept="image/*,application/pdf" class="hidden">
+          </label>
+        </div>
+        <div id="scanStatus" class="hidden rounded-xl p-3 text-sm"></div>
+
+        <input type="hidden" id="fId">
+        <input type="hidden" id="fFileId">
+
+        <div class="grid grid-cols-2 gap-3">
+          <div class="col-span-2">
+            <label class="label" for="fMontant">Montant TTC (€)</label>
+            <input id="fMontant" class="input !text-3xl !font-extrabold !py-3" inputmode="decimal" placeholder="0,00" required>
+          </div>
+          <div class="col-span-2">
+            <label class="label" for="fCommercant">Commerçant</label>
+            <input id="fCommercant" class="input" list="merchantList" placeholder="ex. Carrefour" required>
+            <datalist id="merchantList"></datalist>
+          </div>
+          <div class="col-span-2">
+            <label class="label">Catégorie</label>
+            <div id="catChips" class="flex gap-2 overflow-x-auto no-scrollbar pb-1"></div>
+            <input type="hidden" id="fCategorie">
+          </div>
+          <div>
+            <label class="label" for="fDate">Date</label>
+            <input id="fDate" type="date" class="input" required>
+          </div>
+          <div>
+            <label class="label" for="fMode">Paiement</label>
+            <select id="fMode" class="input"></select>
+          </div>
+          <div>
+            <label class="label" for="fTypeForm">Type</label>
+            <select id="fTypeForm" class="input">
+              <option>Variable</option>
+              <option>Fixe</option>
+            </select>
+          </div>
+          <div>
+            <label class="label" for="fStatut">Statut</label>
+            <select id="fStatut" class="input">
+              <option>OK</option>
+              <option>A vérifier</option>
+            </select>
+          </div>
+          <details class="col-span-2">
+            <summary class="text-sm text-slate-500 cursor-pointer select-none">Plus de détails</summary>
+            <div class="grid gap-3 mt-3">
+              <div>
+                <label class="label" for="fSous">Sous-catégorie</label>
+                <input id="fSous" class="input" placeholder="ex. Courses, Carburant…">
+              </div>
+              <div>
+                <label class="label" for="fNotes">Notes</label>
+                <textarea id="fNotes" class="input" rows="2"></textarea>
+              </div>
+              <a id="fLien" target="_blank" class="hidden text-sm text-indigo-600 dark:text-indigo-400 hover:underline">📎 Voir le justificatif</a>
+            </div>
+          </details>
+        </div>
+
+        <button id="btnSave" type="submit" class="btn w-full bg-indigo-600 hover:bg-indigo-700 text-white text-lg py-3 shadow-lg shadow-indigo-600/30">
+          Enregistrer
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <!-- ============================== DIALOGUE DE CONFIRMATION ============================== -->
+  <div id="dialog" class="hidden fixed inset-0 z-50 grid place-items-center p-4">
+    <div class="absolute inset-0 bg-slate-900/50"></div>
+    <div class="card relative max-w-sm w-full p-5 sheet-enter">
+      <p id="dialogMsg" class="text-sm leading-relaxed"></p>
+      <div class="mt-4 flex gap-2 justify-end">
+        <button id="dialogNo" class="btn bg-slate-100 dark:bg-slate-800">Annuler</button>
+        <button id="dialogYes" class="btn bg-indigo-600 text-white">Confirmer</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="hidden fixed z-50 left-1/2 -translate-x-1/2 bottom-24 sm:bottom-6 px-4 py-3 rounded-2xl bg-slate-900 text-white dark:bg-white dark:text-slate-900 text-sm font-semibold shadow-2xl"></div>
+
+  <?!= include('JavaScript'); ?>
+</body>
+</html>

@@ -1,0 +1,688 @@
+<!-- JavaScript.html — logique de la Web App (saisie, upload, filtres, KPI, graphiques, tableau) -->
+<script>
+'use strict';
+
+/* ============================== ÉTAT ============================== */
+const S = {
+  budgets: [], expenses: [], paymentModes: [], today: '',
+  filters: { year: '', month: '', category: '', type: '', q: '', statut: '' },
+  sort: { key: 'date', dir: -1 },
+  limit: 50,
+  charts: {},
+  modalOpen: false,
+  busy: false,
+  initialized: false,
+};
+
+const MONTHS = ['Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin', 'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre'];
+const MONTHS_SHORT = ['janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'];
+const EUR = new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR' });
+const EUR0 = new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR', maximumFractionDigits: 0 });
+const $ = id => document.getElementById(id);
+
+/* ============================== OUTILS ============================== */
+
+/** google.script.run → Promise */
+function run(fn, ...args) {
+  return new Promise((resolve, reject) => {
+    google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn](...args);
+  });
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function norm(s) {
+  return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+}
+function fmtDate(iso) {
+  if (!iso) return '<span class="text-amber-600">sans date</span>';
+  const [y, m, d] = iso.split('-');
+  return `${d}/${m}/${y}`;
+}
+function pad2(n) { return String(n).padStart(2, '0'); }
+function isDark() { return document.documentElement.classList.contains('dark'); }
+function colorFor(cat) {
+  const b = S.budgets.find(x => x.categorie === cat);
+  return b ? b.couleur : '#94a3b8';
+}
+function hexA(hex, a) {
+  const h = hex.replace('#', '');
+  const n = parseInt(h.length === 3 ? h.split('').map(c => c + c).join('') : h, 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+}
+function parseAmount(v) {
+  const n = parseFloat(String(v).replace(/\s/g, '').replace('€', '').replace(',', '.'));
+  return isFinite(n) ? n : NaN;
+}
+
+function toast(msg, ms = 2600) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.add('hidden'), ms);
+}
+
+/** Petite boîte de confirmation (remplace confirm()) */
+function ask(message, yesLabel = 'Confirmer') {
+  return new Promise(resolve => {
+    $('dialogMsg').innerHTML = message;
+    $('dialogYes').textContent = yesLabel;
+    $('dialog').classList.remove('hidden');
+    const done = v => { $('dialog').classList.add('hidden'); $('dialogYes').onclick = $('dialogNo').onclick = null; resolve(v); };
+    $('dialogYes').onclick = () => done(true);
+    $('dialogNo').onclick = () => done(false);
+  });
+}
+
+function errMsg(e) { return (e && e.message) ? e.message : String(e); }
+
+/* ============================== CHARGEMENT ============================== */
+
+async function load(silent = false) {
+  if (S.busy) return;
+  S.busy = true;
+  if (!silent) $('subtitle').textContent = 'Synchronisation…';
+  try {
+    applyData(await run('getAppData'));
+  } catch (e) {
+    $('subtitle').textContent = 'Erreur de chargement';
+    if (!silent) toast('❌ ' + errMsg(e), 6000);
+  } finally {
+    S.busy = false;
+  }
+}
+
+function applyData(d) {
+  S.budgets = d.budgets;
+  S.expenses = d.expenses;
+  S.paymentModes = d.paymentModes;
+  S.today = d.today;
+  $('lnkSheet').href = d.sheetUrl;
+  $('lnkInbox').href = d.inboxUrl;
+  if (!S.initialized) { initFilters(); initForm(); S.initialized = true; }
+  else refreshFilterOptions();
+  $('subtitle').textContent = `${S.expenses.length} dépenses · mis à jour à ${new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`;
+  render();
+}
+
+/* ============================== FILTRES ============================== */
+
+function initFilters() {
+  const [y, m] = S.today.split('-');
+  S.filters.year = y;
+  S.filters.month = m;
+  refreshFilterOptions();
+
+  $('fYear').onchange = e => { S.filters.year = e.target.value; S.limit = 50; render(); };
+  $('fMonth').onchange = e => { S.filters.month = e.target.value; S.limit = 50; render(); };
+  $('fCategory').onchange = e => { S.filters.category = e.target.value; S.limit = 50; render(); };
+  $('fType').onchange = e => { S.filters.type = e.target.value; S.limit = 50; render(); };
+  let t;
+  $('fSearch').oninput = e => { clearTimeout(t); t = setTimeout(() => { S.filters.q = e.target.value.trim(); S.limit = 50; render(); }, 200); };
+}
+
+function refreshFilterOptions() {
+  const years = new Set([S.today.slice(0, 4)]);
+  S.expenses.forEach(e => e.date && years.add(e.date.slice(0, 4)));
+  $('fYear').innerHTML = [...years].sort().reverse().map(y => `<option value="${y}">${y}</option>`).join('');
+  $('fYear').value = S.filters.year;
+
+  $('fMonth').innerHTML = '<option value="">Toute l\'année</option>' +
+    MONTHS.map((n, i) => `<option value="${pad2(i + 1)}">${n}</option>`).join('');
+  $('fMonth').value = S.filters.month;
+
+  $('fCategory').innerHTML = '<option value="">Toutes catégories</option>' +
+    S.budgets.map(b => `<option value="${esc(b.categorie)}">${esc(b.categorie)}</option>`).join('');
+  $('fCategory').value = S.filters.category;
+  $('fType').value = S.filters.type;
+}
+
+function syncFilterInputs() {
+  $('fYear').value = S.filters.year;
+  $('fMonth').value = S.filters.month;
+  $('fCategory').value = S.filters.category;
+  $('fType').value = S.filters.type;
+}
+
+/** Une dépense correspond-elle aux filtres ? (ignorePeriod : pour la courbe 12 mois) */
+function matches(e, ignorePeriod = false) {
+  const f = S.filters;
+  const periodOff = ignorePeriod || f.statut === 'A vérifier' || !!f.q;   // les tickets à vérifier s'affichent quelle que soit la période
+  if (!periodOff) {
+    if (f.year && e.date.slice(0, 4) !== f.year) return false;
+    if (f.month && e.date.slice(5, 7) !== f.month) return false;
+  }
+  if (f.category && e.categorie !== f.category) return false;
+  if (f.type && e.type !== f.type) return false;
+  if (f.statut && e.statut !== f.statut) return false;
+  if (f.q) {
+    const hay = norm(`${e.commercant} ${e.categorie} ${e.sousCategorie} ${e.notes} ${e.modePaiement} ${e.montant.toFixed(2)} ${e.montant.toFixed(2).replace('.', ',')}`);
+    if (!hay.includes(norm(f.q))) return false;
+  }
+  return true;
+}
+
+function renderActiveFilters() {
+  const chips = [];
+  if (S.filters.statut) chips.push(['statut', `Statut : ${S.filters.statut}`]);
+  if (S.filters.category) chips.push(['category', S.filters.category]);
+  if (S.filters.q) chips.push(['q', `« ${S.filters.q} »`]);
+  $('activeFilters').innerHTML = chips.map(([k, l]) =>
+    `<button data-clear="${k}" class="chip bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">${esc(l)} ✕</button>`).join('');
+  $('activeFilters').querySelectorAll('[data-clear]').forEach(b => b.onclick = () => {
+    S.filters[b.dataset.clear] = '';
+    if (b.dataset.clear === 'q') $('fSearch').value = '';
+    syncFilterInputs(); render();
+  });
+}
+
+/* ============================== PÉRIODE ============================== */
+
+function periodInfo() {
+  const f = S.filters;
+  const [ty, tm, td] = S.today.split('-').map(Number);
+  const year = Number(f.year) || ty;
+  if (f.month) {
+    const m = Number(f.month);
+    const dim = new Date(year, m, 0).getDate();
+    const isCurrent = year === ty && m === tm;
+    const isFuture = year > ty || (year === ty && m > tm);
+    return { months: 1, days: isFuture ? 0 : (isCurrent ? td : dim), label: `${MONTHS[m - 1]} ${year}` };
+  }
+  const months = year === ty ? tm : (year > ty ? 0 : 12);
+  let days;
+  if (year === ty) days = Math.round((new Date(ty, tm - 1, td) - new Date(ty, 0, 1)) / 86400000) + 1;
+  else days = year > ty ? 0 : ((year % 4 === 0 && year % 100 !== 0) || year % 400 === 0 ? 366 : 365);
+  return { months, days, label: year === ty ? `${year} (à date)` : String(year) };
+}
+
+function monthlyBudget() {
+  const list = S.filters.category ? S.budgets.filter(b => b.categorie === S.filters.category) : S.budgets;
+  const filtered = S.filters.type ? list.filter(b => b.typeDefaut === S.filters.type) : list;
+  return filtered.reduce((s, b) => s + b.budget, 0);
+}
+
+/* ============================== RENDU GLOBAL ============================== */
+
+function render() {
+  const rows = S.expenses.filter(e => matches(e));
+  renderActiveFilters();
+  renderKpis(rows);
+  renderCharts(rows);
+  renderTable(rows);
+}
+
+/* ============================== KPI ============================== */
+
+function renderKpis(rows) {
+  const p = periodInfo();
+  const total = rows.reduce((s, e) => s + e.montant, 0);
+  const budget = monthlyBudget() * p.months;
+  const remain = budget - total;
+  const pct = budget > 0 ? (total / budget) * 100 : 0;
+
+  $('kTotal').textContent = EUR.format(total);
+  $('kTotalSub').textContent = (S.filters.statut || S.filters.q) ? 'toutes périodes' : p.label;
+
+  $('kRemain').textContent = budget > 0 ? EUR.format(remain) : '—';
+  $('kRemain').className = 'text-2xl sm:text-3xl font-extrabold tracking-tight ' + (remain < 0 ? 'text-rose-600' : '');
+  const bar = $('kBar');
+  bar.style.width = Math.min(pct, 100) + '%';
+  bar.className = 'h-full rounded-full transition-all duration-500 ' + (pct >= 100 ? 'bg-rose-500' : pct >= 80 ? 'bg-amber-500' : 'bg-emerald-500');
+  $('kRemainSub').textContent = budget > 0 ? `${pct.toFixed(0)} % consommé sur ${EUR0.format(budget)}` : 'Aucun budget défini';
+
+  $('kDaily').textContent = p.days > 0 ? EUR.format(total / p.days) : '—';
+  $('kDailySub').textContent = p.days > 0 ? `sur ${p.days} jour(s)` : '';
+
+  $('kCount').textContent = rows.length;
+  const toCheck = S.expenses.filter(e => e.statut === 'A vérifier').length;
+  $('kCountSub').innerHTML = toCheck
+    ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300 font-semibold">⚠ ${toCheck} à vérifier</span>`
+    : '<span class="text-emerald-600">✓ tout est vérifié</span>';
+
+  $('alertVerify').classList.toggle('hidden', !toCheck || S.filters.statut === 'A vérifier');
+  $('alertCount').textContent = toCheck;
+}
+
+/* ============================== GRAPHIQUES ============================== */
+
+function chartTheme() {
+  const dark = isDark();
+  return { text: dark ? '#cbd5e1' : '#475569', grid: dark ? 'rgba(148,163,184,.12)' : 'rgba(148,163,184,.25)', border: dark ? '#0f172a' : '#ffffff' };
+}
+
+function drawChart(key, canvasId, config) {
+  if (S.charts[key]) S.charts[key].destroy();
+  S.charts[key] = new Chart($(canvasId), config);
+}
+
+function renderCharts(rows) {
+  const th = chartTheme();
+  Chart.defaults.font.family = 'Inter, system-ui, sans-serif';
+  Chart.defaults.color = th.text;
+  const p = periodInfo();
+  const tooltipEur = { callbacks: { label: c => ` ${c.dataset.label ? c.dataset.label + ' : ' : ''}${EUR.format(c.chart.options.indexAxis === 'y' ? c.parsed.x : c.parsed.y)}` } };
+
+  /* --- Donut : répartition par catégorie --- */
+  const byCat = {};
+  rows.forEach(e => { byCat[e.categorie] = (byCat[e.categorie] || 0) + e.montant; });
+  const cats = Object.keys(byCat).sort((a, b) => byCat[b] - byCat[a]);
+  const total = cats.reduce((s, c) => s + byCat[c], 0);
+  drawChart('donut', 'chDonut', {
+    type: 'doughnut',
+    data: { labels: cats, datasets: [{ data: cats.map(c => byCat[c]), backgroundColor: cats.map(colorFor), borderColor: th.border, borderWidth: 3, hoverOffset: 8 }] },
+    options: {
+      maintainAspectRatio: false, cutout: '68%',
+      plugins: {
+        legend: { position: window.innerWidth < 640 ? 'bottom' : 'right', labels: { boxWidth: 10, boxHeight: 10, usePointStyle: true, padding: 12 } },
+        tooltip: { callbacks: { label: c => ` ${c.label} : ${EUR.format(c.parsed)} (${total ? (c.parsed / total * 100).toFixed(1) : 0} %)` } },
+      },
+      onClick: (_, els) => {
+        if (!els.length) return;
+        const c = cats[els[0].index];
+        S.filters.category = S.filters.category === c ? '' : c;
+        syncFilterInputs(); render();
+      },
+    },
+    plugins: [{
+      id: 'center',
+      afterDraw(chart) {
+        const { ctx, chartArea: a } = chart;
+        if (!a) return;
+        const x = (a.left + a.right) / 2, y = (a.top + a.bottom) / 2;
+        ctx.save();
+        ctx.textAlign = 'center';
+        ctx.fillStyle = th.text;
+        ctx.font = '600 11px Inter';
+        ctx.fillText('TOTAL', x, y - 10);
+        ctx.font = '800 18px Inter';
+        ctx.fillStyle = isDark() ? '#f1f5f9' : '#0f172a';
+        ctx.fillText(EUR0.format(total), x, y + 12);
+        ctx.restore();
+      },
+    }],
+  });
+
+  /* --- Barres horizontales : Dépensé vs Budget --- */
+  let budgetCats = S.budgets.map(b => b.categorie);
+  Object.keys(byCat).forEach(c => { if (!budgetCats.includes(c)) budgetCats.push(c); });
+  if (S.filters.category) budgetCats = budgetCats.filter(c => c === S.filters.category);
+  if (S.filters.type) budgetCats = budgetCats.filter(c => byCat[c] || (S.budgets.find(b => b.categorie === c) || {}).typeDefaut === S.filters.type);
+  const months = p.months;
+  $('budgetPeriodLabel').textContent = `budget × ${months} mois`;
+  $('chBudget').parentElement.style.height = Math.max(240, budgetCats.length * 34 + 60) + 'px';
+  drawChart('budget', 'chBudget', {
+    type: 'bar',
+    data: {
+      labels: budgetCats,
+      datasets: [
+        { label: 'Dépensé', data: budgetCats.map(c => byCat[c] || 0), backgroundColor: budgetCats.map(c => {
+            const b = (S.budgets.find(x => x.categorie === c) || {}).budget * months;
+            return (byCat[c] || 0) > b && b > 0 ? '#f43f5e' : colorFor(c);
+          }), borderRadius: 6, barPercentage: 0.9, categoryPercentage: 0.7 },
+        { label: 'Budget', data: budgetCats.map(c => ((S.budgets.find(x => x.categorie === c) || {}).budget || 0) * months),
+          backgroundColor: isDark() ? 'rgba(148,163,184,.22)' : 'rgba(148,163,184,.3)', borderRadius: 6, barPercentage: 0.9, categoryPercentage: 0.7 },
+      ],
+    },
+    options: {
+      indexAxis: 'y', maintainAspectRatio: false,
+      scales: {
+        x: { grid: { color: th.grid }, ticks: { callback: v => EUR0.format(v) } },
+        y: { grid: { display: false } },
+      },
+      plugins: { legend: { position: 'top', align: 'end', labels: { boxWidth: 10, usePointStyle: true } }, tooltip: tooltipEur },
+    },
+  });
+
+  /* --- Évolution 12 mois --- */
+  const [ty, tm] = S.today.split('-').map(Number);
+  let endY = Number(S.filters.year) || ty, endM;
+  if (S.filters.month) endM = Number(S.filters.month);
+  else endM = endY === ty ? tm : 12;
+  const keys = [];
+  for (let i = 11; i >= 0; i--) {
+    const d = new Date(endY, endM - 1 - i, 1);
+    keys.push(`${d.getFullYear()}-${pad2(d.getMonth() + 1)}`);
+  }
+  const byMonth = Object.fromEntries(keys.map(k => [k, 0]));
+  S.expenses.forEach(e => {
+    if (!e.date) return;
+    const k = e.date.slice(0, 7);
+    if (k in byMonth && matches(e, true)) byMonth[k] += e.montant;
+  });
+  const mb = monthlyBudget();
+  const selectedKey = S.filters.month ? `${S.filters.year}-${S.filters.month}` : '';
+  drawChart('trend', 'chTrend', {
+    data: {
+      labels: keys.map(k => `${MONTHS_SHORT[Number(k.slice(5)) - 1]} ${k.slice(2, 4)}`),
+      datasets: [
+        { type: 'bar', label: 'Dépensé', data: keys.map(k => byMonth[k]), borderRadius: 8,
+          backgroundColor: keys.map(k => k === selectedKey ? '#6366f1' : (byMonth[k] > mb && mb > 0 ? hexA('#f43f5e', .75) : hexA('#6366f1', .45))) },
+        { type: 'line', label: 'Budget mensuel', data: keys.map(() => mb), borderColor: '#10b981', borderDash: [6, 6], borderWidth: 2, pointRadius: 0, tension: 0 },
+      ],
+    },
+    options: {
+      maintainAspectRatio: false,
+      scales: { y: { beginAtZero: true, grid: { color: th.grid }, ticks: { callback: v => EUR0.format(v) } }, x: { grid: { display: false } } },
+      plugins: { legend: { position: 'top', align: 'end', labels: { boxWidth: 10, usePointStyle: true } }, tooltip: tooltipEur },
+      onClick: (_, els) => {
+        if (!els.length) return;
+        const k = keys[els[0].index];
+        S.filters.year = k.slice(0, 4);
+        S.filters.month = k.slice(5, 7);
+        refreshFilterOptions(); render();
+      },
+    },
+  });
+}
+
+/* ============================== TABLEAU ============================== */
+
+function renderTable(rows) {
+  const { key, dir } = S.sort;
+  const sorted = rows.slice().sort((a, b) => {
+    const va = a[key], vb = b[key];
+    if (typeof va === 'number') return (va - vb) * dir;
+    return String(va).localeCompare(String(vb), 'fr') * dir;
+  });
+  const shown = sorted.slice(0, S.limit);
+
+  $('tBody').innerHTML = shown.map(e => `
+    <tr class="hover:bg-slate-50 dark:hover:bg-slate-900/60">
+      <td class="px-4 py-3 whitespace-nowrap text-slate-500">${fmtDate(e.date)}</td>
+      <td class="px-2 py-3">
+        <div class="font-semibold truncate max-w-[10rem] sm:max-w-xs">${esc(e.commercant)}</div>
+        <div class="text-xs text-slate-500 md:hidden flex items-center gap-1"><span class="h-2 w-2 rounded-full" style="background:${esc(colorFor(e.categorie))}"></span>${esc(e.categorie)}</div>
+      </td>
+      <td class="px-2 py-3 hidden md:table-cell">
+        <span class="chip !py-1 !text-xs" style="background:${hexA(colorFor(e.categorie), .14)};color:${esc(colorFor(e.categorie))}">${esc(e.categorie)}</span>
+        ${e.sousCategorie ? `<span class="text-xs text-slate-500 ml-1">${esc(e.sousCategorie)}</span>` : ''}
+      </td>
+      <td class="px-2 py-3 text-right font-bold whitespace-nowrap">${EUR.format(e.montant)}</td>
+      <td class="px-2 py-3 hidden lg:table-cell text-slate-500">${esc(e.modePaiement)}</td>
+      <td class="px-2 py-3 hidden lg:table-cell text-slate-500">${esc(e.type)}</td>
+      <td class="px-2 py-3 hidden sm:table-cell">
+        ${e.statut === 'A vérifier'
+          ? '<span class="chip !py-1 !text-xs bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">À vérifier</span>'
+          : '<span class="chip !py-1 !text-xs bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">OK</span>'}
+      </td>
+      <td class="px-4 py-3 text-right whitespace-nowrap">
+        ${e.lien ? `<a href="${esc(e.lien)}" target="_blank" class="inline-grid place-items-center h-8 w-8 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800" title="Justificatif">📎</a>` : ''}
+        <button data-edit="${esc(e.id)}" class="h-8 w-8 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800" title="Modifier">✏️</button>
+        <button data-del="${esc(e.id)}" class="h-8 w-8 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950" title="Supprimer">🗑️</button>
+      </td>
+    </tr>`).join('');
+
+  $('tEmpty').classList.toggle('hidden', rows.length > 0);
+  $('btnMore').classList.toggle('hidden', sorted.length <= S.limit);
+  $('btnMore').textContent = `Afficher plus (${sorted.length - S.limit} restantes)`;
+
+  document.querySelectorAll('.sort-th').forEach(th => {
+    const k = th.dataset.sort;
+    th.textContent = th.textContent.replace(/ [▲▼]$/, '') + (k === key ? (dir > 0 ? ' ▲' : ' ▼') : '');
+  });
+
+  $('tBody').querySelectorAll('[data-edit]').forEach(b => b.onclick = () => openModal(S.expenses.find(e => e.id === b.dataset.edit)));
+  $('tBody').querySelectorAll('[data-del]').forEach(b => b.onclick = () => removeExpense(b.dataset.del));
+}
+
+async function removeExpense(id) {
+  const e = S.expenses.find(x => x.id === id);
+  if (!e) return;
+  const ok = await ask(`Supprimer <b>${esc(e.commercant)}</b> — ${EUR.format(e.montant)} du ${fmtDate(e.date)} ?<br><span class="text-xs text-slate-500">Le justificatif reste dans Drive.</span>`, 'Supprimer');
+  if (!ok) return;
+  try {
+    applyData(await run('deleteExpense', id));
+    toast('🗑️ Dépense supprimée');
+  } catch (err) {
+    toast('❌ ' + errMsg(err), 6000);
+  }
+}
+
+/* ============================== FORMULAIRE ============================== */
+
+function initForm() {
+  $('fMode').innerHTML = '<option value="">—</option>' + S.paymentModes.map(m => `<option>${esc(m)}</option>`).join('');
+  renderCatChips();
+
+  // Saisie éclair : commerçant déjà connu → catégorie, type et paiement repris automatiquement
+  $('fCommercant').addEventListener('change', () => {
+    if ($('fId').value) return;
+    const name = norm($('fCommercant').value);
+    const last = S.expenses.filter(e => norm(e.commercant) === name).sort((a, b) => b.date.localeCompare(a.date))[0];
+    if (last) {
+      setCategory(last.categorie);
+      $('fTypeForm').value = last.type;
+      if (last.modePaiement) $('fMode').value = last.modePaiement;
+    }
+  });
+
+  $('form').onsubmit = ev => { ev.preventDefault(); submitForm(false); };
+  $('btnClose').onclick = closeModal;
+  $('modalBackdrop').onclick = closeModal;
+  $('inCamera').onchange = e => e.target.files[0] && handleReceipt(e.target.files[0], e.target);
+  $('inFile').onchange = e => e.target.files[0] && handleReceipt(e.target.files[0], e.target);
+}
+
+function renderCatChips() {
+  $('catChips').innerHTML = S.budgets.map(b =>
+    `<button type="button" data-cat="${esc(b.categorie)}" class="chip" style="border-color:${esc(b.couleur)};color:${esc(b.couleur)}">${esc(b.categorie)}</button>`).join('');
+  $('catChips').querySelectorAll('[data-cat]').forEach(btn => btn.onclick = () => setCategory(btn.dataset.cat, true));
+}
+
+function setCategory(cat, fromUser = false) {
+  $('fCategorie').value = cat;
+  $('catChips').querySelectorAll('[data-cat]').forEach(btn => {
+    const on = btn.dataset.cat === cat;
+    const c = colorFor(btn.dataset.cat);
+    btn.style.background = on ? c : 'transparent';
+    btn.style.color = on ? '#fff' : c;
+    if (on && fromUser === false) btn.scrollIntoView({ block: 'nearest', inline: 'center' });
+  });
+  if (fromUser) {
+    const b = S.budgets.find(x => x.categorie === cat);
+    if (b) $('fTypeForm').value = b.typeDefaut;
+  }
+}
+
+function openModal(expense) {
+  renderCatChips();
+  $('merchantList').innerHTML = [...new Set(S.expenses.map(e => e.commercant).filter(Boolean))]
+    .slice(0, 300).map(m => `<option value="${esc(m)}">`).join('');
+  $('scanStatus').classList.add('hidden');
+  $('fFileId').value = '';
+  $('fLien').classList.add('hidden');
+
+  const e = expense || {};
+  $('formTitle').textContent = expense ? 'Modifier la dépense' : 'Nouvelle dépense';
+  $('scanZone').classList.toggle('hidden', !!expense);
+  $('fId').value = e.id || '';
+  $('fMontant').value = e.montant ? String(e.montant).replace('.', ',') : '';
+  $('fCommercant').value = e.commercant || '';
+  $('fDate').value = e.date || S.today;
+  $('fMode').value = e.modePaiement || (expense ? '' : 'Carte bancaire');
+  $('fTypeForm').value = e.type || 'Variable';
+  $('fStatut').value = e.statut || 'OK';
+  $('fSous').value = e.sousCategorie || '';
+  $('fNotes').value = e.notes || '';
+  if (e.lien) { $('fLien').href = e.lien; $('fLien').classList.remove('hidden'); }
+  const defaultCat = S.budgets.find(b => b.categorie === 'Alimentation') ? 'Alimentation' : (S.budgets[0] || {}).categorie;
+  setCategory(e.categorie || defaultCat);
+
+  $('modal').classList.remove('hidden');
+  S.modalOpen = true;
+  document.body.style.overflow = 'hidden';
+  if (!expense && window.innerWidth >= 640) setTimeout(() => $('fMontant').focus(), 50);
+}
+
+function closeModal() {
+  $('modal').classList.add('hidden');
+  S.modalOpen = false;
+  document.body.style.overflow = '';
+}
+
+function collectForm() {
+  return {
+    id: $('fId').value,
+    fileId: $('fFileId').value,
+    montant: parseAmount($('fMontant').value),
+    commercant: $('fCommercant').value.trim(),
+    categorie: $('fCategorie').value,
+    date: $('fDate').value,
+    modePaiement: $('fMode').value,
+    type: $('fTypeForm').value,
+    statut: $('fStatut').value,
+    sousCategorie: $('fSous').value.trim(),
+    notes: $('fNotes').value.trim(),
+  };
+}
+
+async function submitForm(force) {
+  const f = collectForm();
+  if (!isFinite(f.montant) || f.montant === 0) { toast('Montant invalide'); $('fMontant').focus(); return; }
+  if (!f.commercant) { toast('Commerçant obligatoire'); $('fCommercant').focus(); return; }
+  if (!f.date) { toast('Date obligatoire'); return; }
+  f.force = force;
+
+  const btn = $('btnSave');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Enregistrement…';
+  try {
+    const res = await run('saveExpense', f);
+    if (res.status === 'duplicate') {
+      const m = res.match;
+      const ok = await ask(`⚠️ Doublon probable : <b>${esc(m.commercant)}</b> — ${EUR.format(m.montant)} le ${fmtDate(m.date)} existe déjà.<br>Enregistrer quand même ?`, 'Enregistrer');
+      if (ok) return submitForm(true);
+      return;
+    }
+    applyData(res.data);
+    closeModal();
+    toast(f.id ? '✅ Dépense modifiée' : '✅ Dépense enregistrée');
+  } catch (err) {
+    toast('❌ ' + errMsg(err), 6000);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Enregistrer';
+  }
+}
+
+/* ============================== PHOTO → DRIVE → OCR GROQ ============================== */
+
+/** Réduit la photo (1600 px, JPEG 85 %) : upload rapide en 4G et moins de jetons côté Groq */
+function prepareFile(file) {
+  return new Promise((resolve, reject) => {
+    if (file.size > 20 * 1024 * 1024) return reject(new Error('Fichier trop lourd (max 20 Mo)'));
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Lecture du fichier impossible'));
+    if (file.type === 'application/pdf') {
+      reader.onload = () => resolve({ base64: String(reader.result).split(',')[1], mime: 'application/pdf' });
+      reader.readAsDataURL(file);
+      return;
+    }
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const MAX = 1600;
+        const scale = Math.min(1, MAX / Math.max(img.width, img.height));
+        const c = document.createElement('canvas');
+        c.width = Math.round(img.width * scale);
+        c.height = Math.round(img.height * scale);
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        resolve({ base64: c.toDataURL('image/jpeg', 0.85).split(',')[1], mime: 'image/jpeg' });
+      };
+      img.onerror = () => {
+        // Format non décodable par le navigateur (ex. HEIC sur Android) : envoi brut, Drive s'en charge
+        resolve({ base64: String(reader.result).split(',')[1], mime: file.type || 'image/jpeg' });
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function scanStatus(html, tone) {
+  const tones = {
+    info: 'bg-indigo-50 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200',
+    ok: 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200',
+    warn: 'bg-amber-50 text-amber-900 dark:bg-amber-950/60 dark:text-amber-200',
+    err: 'bg-rose-50 text-rose-800 dark:bg-rose-950/60 dark:text-rose-200',
+  };
+  const el = $('scanStatus');
+  el.className = 'rounded-xl p-3 text-sm ' + tones[tone];
+  el.innerHTML = html;
+}
+
+async function handleReceipt(file, input) {
+  scanStatus('<span class="spinner"></span>&nbsp; Envoi dans Drive et lecture du ticket…', 'info');
+  $('btnSave').disabled = true;
+  try {
+    const { base64, mime } = await prepareFile(file);
+    const res = await run('uploadReceipt', base64, mime, file.name);
+    const x = res.extraction;
+
+    $('fFileId').value = res.fileId;
+    $('fLien').href = res.fileUrl;
+    $('fLien').classList.remove('hidden');
+    if (x.montant !== '') $('fMontant').value = String(x.montant).replace('.', ',');
+    if (x.commercant) $('fCommercant').value = x.commercant;
+    if (x.date) $('fDate').value = x.date;
+    if (x.categorie) setCategory(x.categorie, true);
+    if (x.modePaiement) $('fMode').value = x.modePaiement;
+    $('fSous').value = x.sousCategorie || '';
+    $('fStatut').value = x.aVerifier ? 'A vérifier' : 'OK';
+    $('fNotes').value = [x.montantOrigine ? `Montant d'origine : ${x.montantOrigine}` : '', x.remarques].filter(Boolean).join(' | ');
+
+    const conf = Math.round((x.confiance || 0) * 100);
+    const engine = x.moteur === 'groq' ? 'Groq Vision' : (x.moteur === 'ocr-drive' ? 'OCR Drive (secours)' : 'aucun moteur');
+    let html = `<b>${x.aVerifier ? '⚠️ À vérifier' : '✅ Ticket lu'}</b> · ${engine} · confiance ${conf} %`;
+    if (x.raisons && x.raisons.length) html += `<br><span class="text-xs">${esc(x.raisons.join(', '))}</span>`;
+    if (res.duplicate) html += `<br><b>Doublon probable</b> avec ${esc(res.duplicate.commercant)} du ${fmtDate(res.duplicate.date)}.`;
+    html += '<br><span class="text-xs opacity-80">Vérifiez les champs puis « Enregistrer ».</span>';
+    scanStatus(html, (x.aVerifier || res.duplicate) ? 'warn' : 'ok');
+  } catch (err) {
+    scanStatus('❌ ' + esc(errMsg(err)) + '<br><span class="text-xs">Vous pouvez saisir la dépense à la main.</span>', 'err');
+  } finally {
+    $('btnSave').disabled = false;
+    input.value = '';
+  }
+}
+
+/* ============================== ÉVÉNEMENTS GLOBAUX ============================== */
+
+document.querySelectorAll('.sort-th').forEach(th => th.onclick = () => {
+  const k = th.dataset.sort;
+  S.sort = { key: k, dir: S.sort.key === k ? -S.sort.dir : (k === 'date' || k === 'montant' ? -1 : 1) };
+  render();
+});
+
+$('btnMore').onclick = () => { S.limit += 50; render(); };
+$('btnRefresh').onclick = () => load();
+$('fab').onclick = () => openModal();
+$('btnAddTop').onclick = () => openModal();
+$('alertVerify').onclick = () => { S.filters.statut = 'A vérifier'; render(); };
+
+$('btnTheme').onclick = () => {
+  const dark = document.documentElement.classList.toggle('dark');
+  try { localStorage.setItem('fin-theme', dark ? 'dark' : 'light'); } catch (e) {}
+  render();
+};
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && S.modalOpen) closeModal();
+  if (e.key === 'n' && !S.modalOpen && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) { e.preventDefault(); openModal(); }
+});
+
+// Rafraîchissement automatique (tickets traités en arrière-plan par le déclencheur)
+setInterval(() => { if (!document.hidden && !S.modalOpen) load(true); }, 60000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !S.modalOpen && S.initialized) load(true); });
+
+let resizeT;
+window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => S.initialized && render(), 250); });
+
+load();
+</script>
